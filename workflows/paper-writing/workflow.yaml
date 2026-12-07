@@ -481,7 +481,7 @@ runtime:
                 type: object
                 additionalProperties: false
                 properties:
-                  paper_language: {enum: [zh-CN, en]}
+                  paper_language: {type: string, pattern: '\S'}
                   word_target: {type: [integer, 'null'], minimum: 1}
                   paper_type: {enum: [null, research, empirical, literature_review, theoretical, case_study, conference]}
                   citation_style: {enum: ['APA 7', 'Chicago Author-Date', 'MLA 9', IEEE, Vancouver, 'GB/T 7714']}

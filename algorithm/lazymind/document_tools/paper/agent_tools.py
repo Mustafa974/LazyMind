@@ -365,7 +365,7 @@ def step_inputs(ctx, pool):
             value['request'] += '\n\n写作需求确认结果：\n' + json.dumps(brief, ensure_ascii=False)
         if 'constraints' in value:
             language = brief.get('paper_language')
-            if language in ('zh-CN', 'en'):
+            if isinstance(language, str) and language.strip():
                 value['constraints']['paper_language'] = language
             if target := planning_target(brief.get('word_target')):
                 value['constraints']['word_target'] = target
@@ -1671,10 +1671,11 @@ def paper_prepare_candidate(output: dict, receipts: list[dict]) -> dict:
             import re
             from .publication import split_references, prose
             target = inputs.get('constraints', {}).get('word_target')
-            if target:
+            language = inputs['constraints']['paper_language']
+            if target and language in ('zh-CN', 'en'):
                 body = prose(split_references(generated['manuscript'])[0])
                 count = len(re.findall(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*", body))
-                if inputs['constraints']['paper_language'] == 'zh-CN':
+                if language == 'zh-CN':
                     count += len(re.findall(r'[\u4e00-\u9fff]', body))
                 if not 0.9 * target <= count <= 1.1 * target:
                     quality_warnings.append(f'稿件篇幅 {count} 与目标 {target} 存在偏差（参考范围 ±10%），已保存供审阅')
