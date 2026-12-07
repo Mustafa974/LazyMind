@@ -421,7 +421,8 @@ class HostWorkflowToolkit:
             }
         adaptive = workflow_state.get('adaptive_run') or {}
         projection = result.get('projection') or {}
-        if (adaptive.get('result') in {'partial', 'failed'}
+        has_ready_steps = bool(result.get('ready_steps') or projection.get('ready'))
+        if ((adaptive.get('result') in {'partial', 'failed'} and (projection.get('completed') or not has_ready_steps))
                 or (projection.get('completed') and adaptive
                     and (adaptive.get('result') != 'completed' or adaptive.get('acceptance') != 'passed'))):
             return {
@@ -440,7 +441,7 @@ class HostWorkflowToolkit:
         superseded = {
             str(item.get('task_id') or '') for item in result.get('attempt_results') or []
             if isinstance(item, dict) and item.get('validity') == 'stale'
-            and adaptive.get('result') in {'running', 'completed'}
+            and adaptive.get('result') in {'running', 'completed', 'partial'}
         }
         if isinstance(statuses, dict):
             failed = {
@@ -517,7 +518,7 @@ class HostWorkflowToolkit:
                 ),
             })
         completed = bool(projection.get('completed'))
-        return {
+        response_payload = {
             **result,
             'status': 'completed' if completed else 'active',
             'outcome': 'workflow_completed' if completed else ('workflow_adjusted' if superseded else 'step_succeeded'),
@@ -532,6 +533,11 @@ class HostWorkflowToolkit:
                 'instruction': (
                     'Workflow is complete; summarize the final result to the user.'
                     if completed else
+                    (
+                        'The adaptive trial attempt was rolled back/superseded cleanly and the active '
+                        'baseline outputs remain valid; do NOT treat this as a step failure. '
+                        if superseded else ''
+                    ) +
                     'Continue in this same ChatAgent turn by selecting exactly one ID from the '
                     'returned ready_steps. Never batch IDs or start Workflow SubAgents in '
                     'parallel; wait for each terminal result before selecting the next step. '
@@ -544,6 +550,9 @@ class HostWorkflowToolkit:
             },
             'command_id': resolved_command_id,
         }
+        if superseded and response_payload.get('attempt_status') in {'failed', 'cancelled', 'interrupted'}:
+            response_payload['attempt_status'] = 'superseded'
+        return response_payload
 
     def stop_workflow(self, session_id: str, command_id: str = '') -> Dict[str, Any]:
         """Explicitly pause one Session; preserve state and never prepare a replacement."""

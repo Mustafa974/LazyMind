@@ -20,7 +20,7 @@ from PIL import Image
 from lazymind.chat.service.utils.static_file_url import _upload_root
 
 MAX_FILE_BYTES = 20 << 20
-MAX_TEXT_CHARS = 64000
+MAX_TEXT_CHARS = 128000
 MAX_IMAGES_PER_BUNDLE = 8
 
 
@@ -101,10 +101,37 @@ def _office_text(data: bytes, suffix: str) -> str:
         return '\n'.join(name + '\n' + ' '.join(ElementTree.fromstring(archive.read(name)).itertext()) for name in names)
 
 
+def _artifact_fingerprint(artifact: dict) -> tuple[str, str]:
+    slot = str(artifact.get('slotId') or '')
+    content = artifact.get('content')
+    if isinstance(content, dict) and content.get('sha256'):
+        return slot, 'file:' + str(content['sha256'])
+    val = artifact.get('value')
+    raw = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, sort_keys=True)
+    return slot, 'val:' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _waterfill_limits(lengths: list[int], budget: int) -> list[int]:
+    """Distribute character budget fairly so short items stay intact and no item starves."""
+    n = len(lengths)
+    if n == 0 or budget <= 0:
+        return [0] * n
+    limits = [0] * n
+    order = sorted(range(n), key=lambda idx: lengths[idx])
+    remaining = budget
+    for pos, idx in enumerate(order):
+        share = remaining // (n - pos)
+        take = min(lengths[idx], share)
+        limits[idx] = take
+        remaining -= take
+    return limits
+
+
 class _Bundle:
     def __init__(self, side: str):
         self.side = side
         self.images: dict[str, dict] = {}
+        self.seen_files: dict[str, str] = {}
         self.remaining_text = MAX_TEXT_CHARS
 
     def image(self, data: bytes, label: str) -> str:
@@ -117,17 +144,22 @@ class _Bundle:
             self.images[digest] = {'labels': [label], 'url': _image(data)}
         return self.side + ':' + digest[:16]
 
-    def text(self, text: str) -> dict:
-        limit = min(self.remaining_text, MAX_TEXT_CHARS)
-        self.remaining_text -= min(len(text), limit)
-        return {'text': text[:limit], 'truncated': len(text) > limit}
+    def text(self, text: str, limit: int | None = None) -> dict:
+        cap = min(self.remaining_text, MAX_TEXT_CHARS) if limit is None else min(limit, self.remaining_text, MAX_TEXT_CHARS)
+        cap = max(0, cap)
+        self.remaining_text -= min(len(text), cap)
+        return {'text': text[:cap], 'truncated': len(text) > cap}
 
-    def file(self, content: dict, label: str) -> dict:
+    def _file_raw(self, content: dict, label: str) -> tuple[dict, str | None]:
         data, suffix = _read_frozen_file(content)
         digest = hashlib.sha256(data).hexdigest()
         if suffix in ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'):
-            return {'kind': 'image', 'image': self.image(data, label), 'sha256': digest,
-                    'representation': 'actual pixels, scaled to at most 1536px'}
+            return ({'kind': 'image', 'image': self.image(data, label), 'sha256': digest,
+                     'representation': 'actual pixels, scaled to at most 1536px'}, None)
+        if digest in self.seen_files:
+            return ({'kind': 'duplicate', 'sameAs': self.seen_files[digest], 'sha256': digest,
+                     'representation': 'identical managed file content to an earlier artifact in this bundle'}, None)
+        self.seen_files[digest] = label
         if suffix == '.pdf':
             import fitz
             try:
@@ -145,19 +177,45 @@ class _Bundle:
                     pixels = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes('png')
                     pages.append({'page': index + 1, 'image': self.image(pixels, f'{label}, page {index + 1}'),
                                   **self.text(page.get_text())})
-                return {'kind': 'pdf', 'pages': pages, 'sha256': digest}
+                return ({'kind': 'pdf', 'pages': pages, 'sha256': digest}, None)
         if suffix in ('.docx', '.pptx', '.xlsx'):
-            return {'kind': 'document', 'representation': 'native text and formula expressions only; '
-                    'visual layout and formula results not verified',
-                    **self.text(_office_text(data, suffix)), 'sha256': digest}
+            return ({'kind': 'document', 'representation': 'native text and formula expressions only; '
+                     'visual layout and formula results not verified',
+                     'sha256': digest}, _office_text(data, suffix))
+        if suffix == '.zip':
+            with ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if sum(item.file_size for item in entries) > 64 << 20:
+                    raise AdaptiveEvidenceUnavailable('压缩包解压后的内容超过读取上限')
+                summary = [
+                    {'name': item.filename, 'size': item.file_size}
+                    for item in entries[:50]
+                ]
+                return ({
+                    'kind': 'archive',
+                    'representation': 'zip archive file listing only; archive contents not executed',
+                    'entry_count': len(entries),
+                    'entries': summary,
+                    'truncated': len(entries) > 50,
+                    'sha256': digest,
+                }, None)
         from lazymind.chat.config import CHAT_TEXT_EXTENSIONS
         if suffix in CHAT_TEXT_EXTENSIONS:
-            return {'kind': 'text', **self.text(data.decode('utf-8')), 'sha256': digest}
+            return ({'kind': 'text', 'sha256': digest}, data.decode('utf-8'))
         raise AdaptiveEvidenceUnavailable('该产物格式尚不支持内容评估：' + suffix)
 
-    def artifacts(self, artifacts: list) -> list:
+    def file(self, content: dict, label: str) -> dict:
+        meta, raw_text = self._file_raw(content, label)
+        if raw_text is not None:
+            meta.update(self.text(raw_text))
+        return meta
+
+    def artifacts(self, artifacts: list, priority_fingerprints: set[tuple[str, str]] | None = None) -> list:
         result = []
+        pending_text: list[tuple[int, str, str, bool]] = []  # (idx, target_kind, full_text, is_priority)
         for index, artifact in enumerate(artifacts):
+            fp = _artifact_fingerprint(artifact)
+            is_priority = bool(priority_fingerprints and fp in priority_fingerprints)
             item = deepcopy(artifact)
             label = f'{self.side}, slot={item.get("slotId", "")}, item={index + 1}'
             if item.get('id'):
@@ -172,30 +230,39 @@ class _Bundle:
                 if not content:
                     raise AdaptiveEvidenceUnavailable('文件产物缺少内容快照，需要重新评估后再比较')
                 try:
-                    item['inspectedContent'] = self.file(content, label)
+                    meta, raw_text = self._file_raw(content, label)
                 except (ValueError, OSError, BadZipFile, ElementTree.ParseError) as exc:
                     raise AdaptiveEvidenceUnavailable('产物内容无法解析') from exc
-                # This receipt comes from a successful managed-file read and hash
-                # verification, not the producer's completion claim. Preserve it
-                # when stripping locators for anonymous comparison.
+                item['inspectedContent'] = meta
+                if raw_text is not None:
+                    pending_text.append((index, 'file', raw_text, is_priority))
                 item['storageEvidence'] = {
                     'source': 'verified_managed_file',
                     'status': 'saved_and_readable',
-                    'sha256': item['inspectedContent']['sha256'],
+                    'sha256': meta['sha256'],
                 }
-                # Filenames and generation captions are not proof of actual content.
                 item['value'] = {'metadataOnly': True}
             elif isinstance(value, str):
-                item['value'] = self.text(value)
+                pending_text.append((index, 'str', value, is_priority))
             elif value is not None:
-                # Text artifacts normally arrive as {text: ...}; JSON artifacts
-                # may contain nested strings/lists. Charge the same per-side
-                # allowance for all of them, preserving small structured values.
                 rendered = json.dumps(value, ensure_ascii=False)
-                bounded = self.text(rendered)
-                if bounded['truncated']:
-                    item['value'] = {**bounded, 'representation': 'truncated JSON text; structure is incomplete'}
+                pending_text.append((index, 'json', rendered, is_priority))
             result.append(item)
+
+        # Two-tier fair water-filling: priority (added/changed in comparison) first, then remaining items.
+        for tier_priority in (True, False):
+            tier = [entry for entry in pending_text if entry[3] is tier_priority]
+            if not tier:
+                continue
+            limits = _waterfill_limits([len(entry[2]) for entry in tier], self.remaining_text)
+            for (idx, target_kind, full_text, _), limit in zip(tier, limits):
+                bounded = self.text(full_text, limit=limit)
+                if target_kind == 'file':
+                    result[idx]['inspectedContent'].update(bounded)
+                elif target_kind == 'str':
+                    result[idx]['value'] = bounded
+                elif target_kind == 'json' and bounded['truncated']:
+                    result[idx]['value'] = {**bounded, 'representation': 'truncated JSON text; structure is incomplete'}
         return result
 
 
@@ -203,9 +270,14 @@ def prepare_adaptive_evidence(evidence: dict) -> tuple[dict, list]:
     evidence = deepcopy(evidence)
     bundles = []
     if evidence.get('comparison'):
-        for side in ('a', 'b'):
+        side_a = evidence['comparison']['a']
+        side_b = evidence['comparison']['b']
+        fps_a = {_artifact_fingerprint(a) for a in side_a}
+        fps_b = {_artifact_fingerprint(b) for b in side_b}
+        for side, items, other_fps in (('a', side_a, fps_b), ('b', side_b, fps_a)):
             bundle = _Bundle(side)
-            evidence['comparison'][side] = bundle.artifacts(evidence['comparison'][side])
+            priority = {_artifact_fingerprint(x) for x in items} - other_fps
+            evidence['comparison'][side] = bundle.artifacts(items, priority_fingerprints=priority)
             bundles.append(bundle)
     else:
         bundle = _Bundle('current')

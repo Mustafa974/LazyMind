@@ -120,7 +120,7 @@ def native_context():
             if len(raw) > MAX_BYTES:
                 raise ValueError('论文输入超过 20 MiB')
             name = path.name.removeprefix(f'{index:04d}_') if isinstance(bound, list) else path.name
-            decoded.append(decode_file(raw, name))
+            decoded.append(decode_file(raw, name, allow_binary=slot.startswith('adaptive_source__')))
         values[slot] = decoded if isinstance(bound, list) else decoded[0]
     return PaperContext.parse({**identity, 'values': values})
 
@@ -129,23 +129,42 @@ def context():
     return _context.get() or native_context()
 
 
-def decode_file(raw, name):
+def decode_file(raw, name, allow_binary=False):
     suffix = Path(name).suffix.lower()
+    digest_hex = hashlib.sha256(raw).hexdigest()
+    if suffix in {'.zip', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}:
+        return {'filename': name, 'source_sha256': digest_hex, 'binary': True,
+                'content_type': suffix.lstrip('.'), 'size_bytes': len(raw),
+                'text': f'[Binary artifact: {name} ({len(raw)} bytes, sha256={digest_hex[:16]})]'}
     if suffix in {'.pdf', '.docx'}:
         from .entry import read_manuscript
         with tempfile.TemporaryDirectory(prefix='paper-input-') as directory:
             path = Path(directory) / ('source' + suffix)
             path.write_bytes(raw)
-            return {'filename': name, 'source_sha256': hashlib.sha256(raw).hexdigest(),
-                    'text': read_manuscript(str(path))}
+            try:
+                return {'filename': name, 'source_sha256': digest_hex,
+                        'text': read_manuscript(str(path))}
+            except Exception:
+                if allow_binary:
+                    return {'filename': name, 'source_sha256': digest_hex, 'binary': True,
+                            'content_type': suffix.lstrip('.'), 'size_bytes': len(raw),
+                            'text': f'[Binary artifact: {name} ({len(raw)} bytes, sha256={digest_hex[:16]})]'}
+                raise
     try:
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError as exc:
+        if allow_binary:
+            return {'filename': name, 'source_sha256': digest_hex, 'binary': True,
+                    'content_type': suffix.lstrip('.') or 'binary', 'size_bytes': len(raw),
+                    'text': f'[Binary artifact: {name} ({len(raw)} bytes, sha256={digest_hex[:16]})]'}
         raise ValueError('当前材料需提供 UTF-8 文本/CSV/TSV/JSON，或 PDF/DOCX 文档') from exc
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
-        return {'filename': name, 'source_sha256': hashlib.sha256(raw).hexdigest(), 'text': text}
+        return {'filename': name, 'source_sha256': digest_hex, 'text': text}
+    if isinstance(parsed, dict):
+        return parsed
+    return {'filename': name, 'source_sha256': digest_hex, 'text': text}
 
 
 def decode_value(value):
@@ -220,7 +239,11 @@ def base_pool(ctx):
                 if previous is None:
                     tables.append(table)
             continue
-        text = value_text(source)
+        if isinstance(source, (list, dict)) and not (
+                isinstance(source, dict) and any(isinstance(source.get(key), str) for key in ('text', 'data', 'value'))):
+            text = json.dumps(source, ensure_ascii=False, indent=2)
+        else:
+            text = value_text(source)
         identifier = 'input-' + digest(source)[:20]
         if identifier in known:
             continue
@@ -256,6 +279,42 @@ def base_pool(ctx):
     return pool
 
 
+_GENERAL_VENUES = frozenset({
+    'general', 'none', 'null', 'default', 'n/a',
+    '无', '暂无', '不限', '通用', '通用学术标准', '暂无特定目标', '暂无特定目标（按通用学术标准）',
+})
+
+
+def _normalize_target_venue(raw) -> str:
+    if raw is None:
+        return ''
+    venue = value_text(raw).strip()
+    if not venue or venue.lower() in _GENERAL_VENUES or venue in _GENERAL_VENUES:
+        return ''
+    return venue
+
+
+def _peer_review_target_venue(ctx) -> str:
+    if ctx.values.get('target_venue') is not None:
+        return _normalize_target_venue(ctx.values['target_venue'])
+    launch = ctx.launch_request or ''
+    decoder = json.JSONDecoder()
+    for marker in ('Confirmed workflow parameters:', 'Workflow clarification answers:'):
+        pos = launch.rfind(marker)
+        if pos < 0:
+            continue
+        start = launch.find('{', pos + len(marker))
+        if start < 0:
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(launch, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get('target_venue'), str):
+            return _normalize_target_venue(parsed['target_venue'])
+    return ''
+
+
 def step_inputs(ctx, pool):
     if ctx.step_id == 'finish':
         return {}
@@ -268,7 +327,32 @@ def step_inputs(ctx, pool):
         if any(pool['current'].get(key) and pool['current'][key] not in prepared['inputs']
                for key in ('papers', 'source_data', 'data')):
             raise contracts.MissingMaterials('材料已更新，请先回到 F3 整理并确认')
-    value = business_input(ctx.step_id, pool, ctx.request or pool.get('request', ''))
+    request = ctx.request or pool.get('request', '')
+    if ctx.step_id == 'peer_review':
+        from .review.venue_templates import format_venue_guidance, resolve_venue_template
+
+        target_venue = _peer_review_target_venue(ctx)
+        current = (ctx.request or '').strip()
+        bound_review = None
+        if ctx.values.get('review_request') is not None:
+            bound_review = value_text(ctx.values['review_request'])
+            contracts.text(bound_review, 'review_request')
+        template = resolve_venue_template(current, target_venue, bound_review or '')
+        parts = []
+        if target_venue:
+            parts.append(f'Target venue: {target_venue}')
+        parts.append(format_venue_guidance(template))
+        if bound_review is not None:
+            parts.append(bound_review)
+            if current and current != bound_review.strip():
+                parts.append(f'本轮补充要求（优先于上述要求）：\n{current}')
+        else:
+            if current:
+                parts.append(f'本轮补充要求（优先于上述要求）：\n{current}')
+            elif (pool.get('request') or '').strip():
+                parts.append(pool['request'].strip())
+        request = '\n\n'.join(parts)
+    value = business_input(ctx.step_id, pool, request)
     if 'constraints' in value:
         from .writing.requirements import resolve_constraints
         value['constraints'] = resolve_constraints(value['constraints'], ctx.launch_request,
@@ -609,6 +693,13 @@ def _read_material(ctx, pool, cache, material_id, offset, limit):
         if key not in values:
             raise ValueError('只能读取本步骤绑定的输入或契约引用')
         value = values[key]
+        text = _material_text(value)
+        return {'source': {'material_id': material_id, 'inputs_digest': digest(ctx.scope)},
+                'offset': offset, 'text': text[offset:offset + limit],
+                'next_offset': offset + limit if offset + limit < len(text) else None,
+                'total_characters': len(text), 'source_sha256': hashlib.sha256(text.encode()).hexdigest()}
+    if material_id.startswith('adaptive_source__') and material_id in ctx.values:
+        value = ctx.values[material_id]
         text = _material_text(value)
         return {'source': {'material_id': material_id, 'inputs_digest': digest(ctx.scope)},
                 'offset': offset, 'text': text[offset:offset + limit],

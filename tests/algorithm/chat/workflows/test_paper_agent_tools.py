@@ -177,6 +177,120 @@ def test_reviewer_cannot_read_hidden_pool_or_data_attachments(paper_context, dat
         assert tools.paper_read_material('dataset')['text'] == dataset['text']
 
 
+def test_peer_review_preserves_bound_review_request_slot(paper_context):
+    pool = pool_from_business({'topic': 'Review', 'request': '写作要求', 'manuscript': '# Paper\n\nBody.'})
+    bound = {'filename': 'review_request.txt', 'source_sha256': '0' * 64, 'text': '重点核查实验与结论'}
+
+    ctx = replace(paper_context, step_id='peer_review', request='',
+                  values={'seed_pool': pool, 'review_request': bound})
+    with tools.paper_scope(ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert 'Built-in venue review template (General Academic Peer Review' in req
+        assert req.endswith('重点核查实验与结论')
+
+    same_ctx = replace(ctx, request='重点核查实验与结论')
+    with tools.paper_scope(same_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert req.count('重点核查实验与结论') == 1
+
+    extra_ctx = replace(ctx, request='重点核查消融实验')
+    with tools.paper_scope(extra_ctx):
+        combined = tools.paper_prepare_inputs()['input']['request']
+        assert '重点核查实验与结论' in combined and '重点核查消融实验' in combined
+
+    blank_ctx = replace(ctx, values={'seed_pool': pool, 'review_request': '   '})
+    with tools.paper_scope(blank_ctx):
+        with pytest.raises(ValueError, match='review_request'):
+            tools.paper_prepare_inputs()
+
+
+def test_peer_review_injects_target_venue_from_slot_or_launch_request(paper_context):
+    pool = pool_from_business({'topic': 'Review', 'request': '写作要求', 'manuscript': '# Paper\n\nBody.'})
+
+    # Bound slot survives a generic multi-step peer-review turn request and injects matching template.
+    slot_ctx = replace(
+        paper_context, step_id='peer_review', request='帮我模拟审稿',
+        values={'seed_pool': pool, 'target_venue': {'filename': 'target_venue.txt', 'source_sha256': '0' * 64, 'text': 'NeurIPS'}},
+    )
+    with tools.paper_scope(slot_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert req.startswith('Target venue: NeurIPS')
+        assert 'Built-in venue review template (AI/ML Top Conference' in req
+        assert 'OpenReview' in req
+        assert '帮我模拟审稿' in req
+
+    # Fallback extracts target_venue from launch_request clarification parameters.
+    launch_ctx = replace(
+        paper_context, step_id='peer_review', request='帮我审稿',
+        launch_request='写一篇论文\n\nConfirmed workflow parameters:\n{"target_venue": "IEEE TPAMI", "paper_language": "en"}',
+        values={'seed_pool': pool},
+    )
+    with tools.paper_scope(launch_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert req.startswith('Target venue: IEEE TPAMI')
+        assert 'Built-in venue review template (IEEE / ACM Transactions' in req
+        assert '帮我审稿' in req
+
+    # Default sentinel "general" injects the built-in general template without a Target venue prefix.
+    general_ctx = replace(
+        paper_context, step_id='peer_review', request='检查方法与实验',
+        launch_request='Confirmed workflow parameters:\n{"target_venue": "general"}',
+        values={'seed_pool': pool, 'target_venue': 'general'},
+    )
+    with tools.paper_scope(general_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert 'Target venue:' not in req
+        assert 'Built-in venue review template (General Academic Peer Review' in req
+        assert '检查方法与实验' in req
+
+    # Current-turn venue overrides startup venue template selection.
+    override_ctx = replace(
+        paper_context, step_id='peer_review', request='改按 ACL 标准审稿',
+        values={'seed_pool': pool, 'target_venue': 'NeurIPS', 'review_request': '重点核查实验设计'},
+    )
+    with tools.paper_scope(override_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert 'Target venue: NeurIPS' in req
+        assert 'Built-in venue review template (NLP Top Conference' in req
+        assert '重点核查实验设计' in req
+        assert '改按 ACL 标准审稿' in req
+
+    # Unknown venue passes Target venue and falls back to the general template layout.
+    unknown_ctx = replace(
+        paper_context, step_id='peer_review', request='帮我审稿',
+        values={'seed_pool': pool, 'target_venue': 'Journal of Unfamiliar Studies'},
+    )
+    with tools.paper_scope(unknown_ctx):
+        req = tools.paper_prepare_inputs()['input']['request']
+        assert req.startswith('Target venue: Journal of Unfamiliar Studies')
+        assert 'Built-in venue review template (General Academic Peer Review' in req
+
+
+@pytest.mark.parametrize(('venue', 'expected_id'), [
+    ('NIPS', 'ml_top_conf'),
+    ('NeurIPS 2026', 'ml_top_conf'),
+    ('ACL', 'nlp_conf'),
+    ('EMNLP', 'nlp_conf'),
+    ('CVPR', 'cv_conf'),
+    ('IEEE Transactions on Neural Networks', 'ieee_acm_trans'),
+    ('Nature', 'nature_science'),
+    ('Nature Communications', 'nature_science'),
+    ('The Lancet', 'medical_clinical'),
+    ('NPJ Digital Medicine', 'medical_clinical'),
+    ('计算机学报', 'chinese_core'),
+    ('中文核心期刊', 'chinese_core'),
+    ('Journal of Foo Bar', None),
+])
+def test_builtin_venue_template_matching(venue, expected_id):
+    from lazymind.document_tools.paper.review.venue_templates import match_venue_in_request, match_venue_template
+
+    matched = match_venue_template(venue)
+    assert (matched.id if matched else None) == expected_id
+    # Guard against common English words triggering Nature/Science in free-form requests.
+    assert match_venue_in_request('Evaluate the nature of science and cell behavior in section 2.') is None
+    assert match_venue_in_request('准备投 Nature，请严格审稿').id == 'nature_science'
+
+
 def test_external_worker_cannot_submit_or_forge_a_publication(paper_context):
     with tools.paper_scope(paper_context):
         with pytest.raises(ValueError, match='不能保存'):
