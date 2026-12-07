@@ -93,10 +93,11 @@ runtime:
       question: 这篇论文有指定的投稿或提交目标吗？
       reason: 指定目标可能有自己的格式和篇幅要求。
       type: single
+      choice_policy: fixed
       resolution: model
       required: true
       allow_other: true
-      choices: ['暂无特定目标（按通用学术标准）']
+      choices: ['暂无特定目标（按通用学术标准）', NeurIPS, ICML, ICLR, ACL, EMNLP, CVPR, ICCV, ECCV]
       value_aliases: {'暂无特定目标（按通用学术标准）': general}
       applies_when: {field: paper_writing_scope, equals: new_paper}
       ask_when: >
