@@ -473,9 +473,18 @@ The gap description is a hypothesis from a planner: verify it, do not assume it 
 '''
 
 
+def _clean_json_response(raw: Any) -> str:
+    text = str(raw or '').strip()
+    text = re.sub(r'<think\b[^>]*>.*?</think>\s*', '', text, flags=re.IGNORECASE | re.DOTALL).strip()
+    fence = re.match(r'^```(?:json)?\s*(.*?)\s*```$', text, flags=re.IGNORECASE | re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    return text
+
+
 def parse_proposal(response: str) -> dict[str, Any]:
     # Strict parsing: malformed output must surface as an error, not a false pass.
-    return OptimizationProposal.model_validate_json(response).model_dump(exclude_defaults=True)
+    return OptimizationProposal.model_validate_json(_clean_json_response(response)).model_dump(exclude_defaults=True)
 
 
 def optimize_workflow(context: dict[str, Any]) -> dict[str, Any]:
@@ -523,17 +532,18 @@ def optimize_workflow(context: dict[str, Any]) -> dict[str, Any]:
         response = AutoModel(model=role).share(prompt='', stream=False, format=model_response_text)(
             prompt, **({'llm_chat_history': image_history} if image_history else {})
         )
+        cleaned = _clean_json_response(response)
         if comparison:
-            result = response_model.model_validate_json(str(response or '')).model_dump()
+            result = response_model.model_validate_json(cleaned).model_dump()
             return {'comparison': result}
         if frozen_requirements:
             # The model cannot rewrite or rephrase the fixed demand basis. Join
             # its new proposal to server-owned requirements, then apply the same
             # semantic validation as the initial plan; malformed output still fails.
-            result = response_model.model_validate_json(str(response or '')).model_dump()
+            result = response_model.model_validate_json(cleaned).model_dump()
             result['feedback']['requirements'] = frozen_requirements
             return OptimizationProposal.model_validate(result).model_dump(exclude_defaults=True)
-        result = response_model.model_validate_json(str(response or '')).model_dump(exclude_defaults=True)
+        result = response_model.model_validate_json(cleaned).model_dump(exclude_defaults=True)
         return result
     finally:
         lazyllm.globals.clear()
