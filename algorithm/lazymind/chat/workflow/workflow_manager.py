@@ -2028,8 +2028,12 @@ def _workflow_trigger_tools(
                 )
                 semantic_values = {}
                 resolved_attachment_paths = {}
-                if managed(runtime):
+                if managed(runtime) and not (bound_id == 'paper-writing' and existing_session_id):
                     previous = dict((bound_clarification or {}).get('values') or {})
+                    paper_startup = None
+                    if bound_id == 'paper-writing' and 'paper_writing_scope' in clarification_ids:
+                        from lazymind.document_tools.paper.writing import startup as paper_startup
+                        input_bindings = paper_startup.startup_bindings(input_bindings)
                     for field in _runtime_clarification_fields(runtime):
                         attachment = field.get('attachment') or {}
                         material_id = attachment.get('material_id')
@@ -2059,6 +2063,8 @@ def _workflow_trigger_tools(
                     semantic_values, missing = resolve_fields(
                         runtime, bound_query, input_bindings, previous, clarification_extractions,
                     )
+                    if paper_startup:
+                        semantic_values, missing = paper_startup.prepare_clarification(semantic_values, missing)
                     if missing:
                         from lazyllm.tools.agent.base import _write_agent_data
                         card = startup_card(missing, startup_metadata(
