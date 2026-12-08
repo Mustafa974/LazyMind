@@ -1,9 +1,4 @@
 {
-  "1fc1c47cb85590a881807f3e49d87ab36cc6b879e3f76640cbb2299479e2a0d1": {
-    "commit": "295489a64ee97fc4baa2235996f87f744fbf95ee",
-    "path": "workflows/paper-writing",
-    "updated_at": "2026-12-04T15:18:21+08:00"
-  },
   "2095a9d940dd400243fb75e6cf6dc26cfa23576840b8d6b9d5662675841502f0": {
     "commit": "b1cc4bef8c81410755ae6109d69161ade3e17a4e",
     "path": "workflows/paper_workflow_mock",
@@ -38,6 +33,11 @@
     "commit": "295489a64ee97fc4baa2235996f87f744fbf95ee",
     "path": "workflows/ppt-workflow",
     "updated_at": "2026-12-04T15:18:21+08:00"
+  },
+  "bda98bb9e21c50c33097aaadcb1b59e24331a2444c0586771f5d7b32d6eb3c82": {
+    "commit": "e5889178beb56bfdfcfbe387d359615db4202f6f",
+    "path": "workflows/paper-writing",
+    "updated_at": "2026-12-07T18:23:58+08:00"
   },
   "c180309d804e1a43a5ef27cad362e572dc7214e353bc03a9520e79e24b9eba97": {
     "commit": "3b2fa99c203e2c101d50457cf0a48bff292e738a",

@@ -25,8 +25,10 @@ from .source_preparation import SourcePreparation, pending_sources, prepare_sour
 from .workflow import (STEP_NODE, add_material, business_input, material,
                        paper_source_ids, pool_from_business, pool_from_inputs,
                        render_material, validate_pool, with_source_notice)
+from .writing.startup import confirmed_reference_range, confirmed_requirements, planning_target
 
 VALIDATOR = 'paper-agent-v1'
+WRITING_STEPS = {'research_topic', 'refine_topic', 'literature_review', 'write_outline', 'write_document'}
 _context = ContextVar('paper_agent_context', default=None)
 _operation_cancel = ContextVar('paper_operation_cancel', default=None)
 MAX_BYTES = 20 * 1024 * 1024
@@ -353,10 +355,24 @@ def step_inputs(ctx, pool):
                 parts.append(pool['request'].strip())
         request = '\n\n'.join(parts)
     value = business_input(ctx.step_id, pool, request)
+    current_request = ctx.request
+    brief = confirmed_requirements(ctx.launch_request) if ctx.step_id in WRITING_STEPS else {}
+    if brief:
+        if confirmed_requirements(value['request']) == brief:
+            # The launch request already supplied the confirmed values above the first step.
+            current_request = ''
+        else:
+            value['request'] += '\n\n写作需求确认结果：\n' + json.dumps(brief, ensure_ascii=False)
+        if 'constraints' in value:
+            language = brief.get('paper_language')
+            if isinstance(language, str) and language.strip():
+                value['constraints']['paper_language'] = language
+            if target := planning_target(brief.get('word_target')):
+                value['constraints']['word_target'] = target
     if 'constraints' in value:
         from .writing.requirements import resolve_constraints
         value['constraints'] = resolve_constraints(value['constraints'], ctx.launch_request,
-                                                   current_request=ctx.request)
+                                                   current_request=current_request)
     if ctx.step_id == 'revise_document':
         import re
         request = ctx.request or ''
@@ -493,11 +509,14 @@ def _prepared_inputs(ctx, pool=None, value=None) -> dict:
         result['search_plan_schema'] = SearchPlan.model_json_schema()
         result['search_guidance'] = ('Use short, complementary'
                                      + MATERIAL_SELECTION_PROMPT.split('Use short, complementary', 1)[1])
-        result['paper_count_range'] = {'min': config['paper_review_min_paper_count'],
-                                       'max': config['paper_review_max_paper_count']}
+        minimum, maximum = confirmed_reference_range(ctx.launch_request) or (
+            config['paper_review_min_paper_count'], config['paper_review_max_paper_count'],
+        )
+        result['paper_count_range'] = {'min': minimum, 'max': maximum}
         result['retrieval_contract'] = (
-            'Plan before searching. Return output.search_plan with requested_paper_count set to the actual '
-            'user-requested FINAL total, including retained academic papers, or null when unspecified. '
+            'Plan before searching. Use paper_count_range as the target range. Return output.search_plan with '
+            'requested_paper_count set to the user-confirmed exact FINAL total, including retained academic papers. '
+            'Use null when working to a range. '
             'Background does not count. Use concise complementary queries and page the returned snapshots. '
             'Fill the shortfall with relevant readable papers, never weak padding. A requested total is '
             'reported at publication. Preserve real sources and disclose an unattainable shortfall without '
@@ -1617,6 +1636,9 @@ def paper_prepare_candidate(output: dict, receipts: list[dict]) -> dict:
                 search_plan = SearchPlan()
                 quality_warnings.append('检索计划格式未完整记录，已保留实际取得的文献继续流程。')
             requested = search_plan.requested_paper_count
+            if requested_range := confirmed_reference_range(ctx.launch_request):
+                requested, maximum = requested_range
+                search_plan.requested_paper_count = requested if requested == maximum else None
             actual = _paper_count(generated['papers'])
             if requested is not None and actual < requested:
                 quality_warnings.append(
@@ -1649,10 +1671,11 @@ def paper_prepare_candidate(output: dict, receipts: list[dict]) -> dict:
             import re
             from .publication import split_references, prose
             target = inputs.get('constraints', {}).get('word_target')
-            if target:
+            language = inputs['constraints']['paper_language']
+            if target and language in ('zh-CN', 'en'):
                 body = prose(split_references(generated['manuscript'])[0])
                 count = len(re.findall(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*", body))
-                if inputs['constraints']['paper_language'] == 'zh-CN':
+                if language == 'zh-CN':
                     count += len(re.findall(r'[\u4e00-\u9fff]', body))
                 if not 0.9 * target <= count <= 1.1 * target:
                     quality_warnings.append(f'稿件篇幅 {count} 与目标 {target} 存在偏差（参考范围 ±10%），已保存供审阅')

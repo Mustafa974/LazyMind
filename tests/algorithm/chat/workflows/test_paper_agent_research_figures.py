@@ -42,6 +42,30 @@ def test_requested_coverage_preserves_real_sources_and_never_blocks(context, cou
     assert [paper['text'] for paper in material(pool, 'papers')['content']] == [p['text'] for p in papers]
 
 
+def test_confirmed_reference_range_reaches_literature_review(context):
+    brief = {'paper_writing_scope': 'new_paper', 'reference_count': '20–30 篇（可能耗时更长）'}
+    launch_request = 'Write about interactive writing.\n\nConfirmed workflow parameters:\n' + json.dumps(brief)
+    prepared = tools._prepared_inputs(replace(context, launch_request=launch_request))
+
+    assert prepared['paper_count_range'] == {'min': 20, 'max': 30}
+
+
+def test_confirmed_custom_language_reaches_outline_and_document(context):
+    brief = {'paper_writing_scope': 'new_paper', 'paper_language': '日语', 'word_target': '4000 words'}
+    launch = 'Write about interactive writing.\n\nConfirmed workflow parameters:\n' + json.dumps(brief)
+    pool = pool_from_business({'topic': 'Interactive writing', 'writing_materials': 'Source notes.'})
+    ctx = replace(context, values={'seed_pool': pool}, step_id='write_outline', request=launch, launch_request=launch)
+    with tools.paper_scope(ctx):
+        outline = tools.paper_prepare_inputs()['input']['constraints']
+    assert (outline['paper_language'], outline['word_target']) == ('日语', 4000)
+
+    add_material(pool, 'outline', '# 対話型の執筆\n\n## はじめに', [], [])
+    ctx = replace(ctx, step_id='write_document', request='Change the full paper to 3000 words.')
+    with tools.paper_scope(ctx):
+        document = tools.paper_prepare_inputs()['input']['constraints']
+    assert (document['paper_language'], document['word_target']) == ('日语', 3000)
+
+
 def test_search_exposes_complementary_sources_and_reuses_snapshot(context, monkeypatch):
     from lazymind.document_tools.paper.review import materials, search
     calls = []

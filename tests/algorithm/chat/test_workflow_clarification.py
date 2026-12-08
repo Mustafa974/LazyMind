@@ -480,6 +480,42 @@ def startup_tools(monkeypatch):
     return build, client, toolkit, events
 
 
+@pytest.mark.parametrize('needs_clarification', [False, True])
+def test_paper_startup_asks_only_for_missing_requirements(startup_tools, needs_clarification):
+    build, _, toolkit, events = startup_tools
+    request = '写一篇关于多智能体的英文论文，全文 6000 词。'
+    inputs = {'paper_writing_scope': 'new_paper', 'paper_language': 'en', 'word_target': '6000 词'}
+    if needs_clarification:
+        inputs['research_direction_options'] = json.dumps(['协作中的任务分配', '失败恢复'])
+    else:
+        request += '计划投 CHI，研究任务分配的失败恢复，引用 30 篇参考文献。'
+        inputs.update(target_venue='CHI', research_direction='任务分配的失败恢复', reference_count='30')
+    trigger = build(policy('paper-writing'), request, workflow_id='paper-writing')
+
+    result = trigger(input_bindings=inputs)
+
+    if needs_clarification:
+        toolkit.prepare_workflow.assert_not_called()
+        [event] = events
+        assert event[0] == 'ask_pending'
+        [venue, direction, references] = event[1]['questions']
+        assert venue['id'] == 'target_venue' and venue['choice_policy'] == 'fixed'
+        assert venue['choices'] == [
+            '暂无特定目标（按通用学术标准）', 'NeurIPS', 'ICML', 'ICLR', 'ACL', 'EMNLP',
+            'CVPR', 'ICCV', 'ECCV', '__ask_user_other__',
+        ]
+        assert direction['id'] == 'research_direction'
+        assert direction['choices'] == ['协作中的任务分配', '失败恢复', '__ask_user_other__']
+        assert references['id'] == 'reference_count'
+        assert references['choices'] == [
+            '12–20 篇（默认）', '20–30 篇（可能耗时更长）', '30–40 篇（可能耗时更长）', '__ask_user_other__',
+        ]
+    else:
+        assert result['outcome'] == 'ready'
+        assert not events
+        assert toolkit.prepare_workflow.call_args.kwargs['clarification_values'] == inputs
+
+
 @pytest.mark.parametrize('brief,model_choice,count_evidence', [
     ('给我生成 12 页关于2026年英雄联盟 世界赛 比赛进程的ppt ai 底图 15分钟介绍 面向游戏观众 赛博朋克风格',
      'enabled', '12 页'),
